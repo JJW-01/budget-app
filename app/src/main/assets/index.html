@@ -136,9 +136,15 @@ nav.tabs button[aria-current=true]{color:var(--ink);background:var(--card);font-
 
   <div class="view" id="v-set"><div class="stack">
     <section class="card">
-      <h2>카드 결제 자동 기록 <span id="notifState" class="pill off">꺼짐</span></h2>
-      <p class="hint" style="margin-top:0">카드사 앱 알림이나 승인 문자 알림이 오면 금액·가맹점을 읽어 자동으로 기록해요. 가맹점별로 한 번 분류하면 다음부터는 알아서 그 봉투에서 빠져요.</p>
+      <h2>결제·송금 자동 기록 <span id="notifState" class="pill off">꺼짐</span></h2>
+      <p class="hint" style="margin-top:0">카드사 앱·승인 문자, 카카오페이·토스 결제와 송금, 은행 출금·이체, 삼성페이 알림을 읽어 자동으로 기록해요. 입금과 페이 충전은 빼요. 가맹점이나 받는 사람별로 한 번 분류하면 다음부터는 알아서 그 봉투에서 빠져요.</p>
       <button class="btn" id="notifBtn" type="button" style="margin-top:10px">알림 접근 허용하러 가기</button>
+    </section>
+    <section class="card">
+      <h2>놓친 알림 <em>기록하지 않은 돈 알림 최근 20건</em></h2>
+      <div id="missRows"></div>
+      <div class="btns" id="missBtns" style="margin-top:8px"><button class="btn ghost" id="missCopy" type="button">전체 복사</button><button class="btn ghost" id="missClear" type="button">비우기</button></div>
+      <p class="hint">돈을 썼는데 자동 기록이 안 됐다면 여기서 기록을 누르세요. 전체 복사해서 보내 주면 그 형식도 자동으로 읽히게 고칠 수 있어요.</p>
     </section>
     <section class="card">
       <h2>분류와 월 예산 <em>고정비는 매달 자동 차감</em></h2>
@@ -217,24 +223,65 @@ function calc(mo){
 }
 
 /* ---------- 카드 문자·알림 해석 ---------- */
-function parseText(t,ts){
-  t=String(t||'').replace(/\[Web발신\]/g,'');
-  const amts=[...t.matchAll(/([0-9][0-9,]{2,})\s*원/g)].map(x=>toNum(x[1])).filter(v=>v>=100);
+const APP_NAMES=[[/kakaopay/,'카카오페이'],[/kakao\.talk/,'카카오페이'],[/spay|samsungpay|wallet/,'삼성페이'],[/viva\.republica/,'토스'],
+ [/naverpay|naver\.android\.pay/,'네이버페이'],[/payco/,'페이코'],[/kakaobank/,'카카오뱅크'],[/bank|kbstar|shinhan|woori|hana|nh\.|nonghyup|ibk|kbank|epost|suhyup|kfcc|busan|dgb|kjb|jbb|knb|citi|sc/,'은행'],
+ [/messaging|mms|sms/,'문자'],[/card/,'카드']];
+const appName=pkg=>{if(!pkg)return'알림';const p=pkg.toLowerCase();for(const[re,n] of APP_NAMES)if(re.test(p))return n;return'알림'};
+const PAYSVC=/카카오페이|토스|네이버페이|페이코|삼성페이|삼성월렛|페이북|스마일페이|쿠페이|SSG ?PAY/i;
+const MONEY_RE=/(?:[₩￦]|KRW)\s*([0-9][0-9,]*)|([0-9][0-9,]*)\s*원|(?<![\d,.])(\d{1,3}(?:,\d{3})+)(?![\d,])/g;
+function moneyTokens(t){
+  const out=[];
+  for(const x of t.matchAll(MONEY_RE)){
+    const v=toNum(x[1]||x[2]||x[3]);if(v<100)continue;
+    const before=t.slice(Math.max(0,x.index-8),x.index),after=t.slice(x.index+x[0].length,x.index+x[0].length+6);
+    if(/잔액|잔고|누적|한도|가능|포인트|적립|이용액|합계/.test(before.split('\n').pop()))continue;
+    if(/^\s*(적립|캐시백|포인트|할인)/.test(after))continue;
+    out.push({v,i:x.index});
+  }
+  return out;
+}
+function parseText(t,ts,pkg){
+  t=String(t||'').replace(/\[Web발신\]/g,'').replace(/입출금/g,'');
+  const amts=moneyTokens(t);
   if(!amts.length)return null;
+  if(/\(광고\)|이벤트|혜택|쿠폰|프로모션|대출|금리|추천/.test(t)&&!/승인|결제 ?완료|출금/.test(t))return{skip:'광고'};
+  const cancel=/취소|환불/.test(t);
+  const isPay=/승인|결제|일시불|할부|체크카드|신용카드|사용금액|구매|지불|카드.*사용/.test(t);
+  const isSend=/송금|보냈|이체|출금|인출|자동납부|지급 ?완료/.test(t);
+  const isIn=/입금|받았|받기 ?완료|님이[^\n]{0,20}보냈|이자|급여/.test(t);
+  if(/충전/.test(t)&&!isPay)return{skip:'충전'};
+  if(isIn&&!isPay&&!/출금|송금 ?완료|님(에게|께)/.test(t))return{skip:'입금'};
+  if(!isPay&&!isSend&&!cancel)return{skip:'결제 아님'};
+  // 금액: 결제·출금 같은 말 바로 뒤에 나오는 금액을 먼저, 없으면 첫 금액
+  const kw=t.search(/결제|승인|출금|송금|이체|보냈|금액|사용/);
+  let pick=amts[0];
+  if(kw>=0){const after=amts.find(a=>a.i>kw&&a.i-kw<30);if(after&&!amts.some(a=>a.i<kw&&kw-a.i<12))pick=after}
   const base=ts?new Date(ts):new Date();
   let y=base.getFullYear(),m=base.getMonth()+1,d=base.getDate();
-  const dm=t.match(/(\d{1,2})[\/.](\d{1,2})\s*(\d{1,2}:\d{2})?/);
+  const dm=t.match(/(?:^|[^\d])(\d{1,2})[\/.](\d{1,2})(?![\d])\s*(\d{1,2}:\d{2})?/);
   if(dm){const mm=+dm[1],dd=+dm[2];if(mm>=1&&mm<=12&&dd>=1&&dd<=31){if(mm>m+1)y--;m=mm;d=dd}}
-  let mer='';
-  const tm=t.match(/\d{1,2}:\d{2}[ \t]+([^\n]+)/);
-  if(tm)mer=tm[1];
+  // 상대(가맹점·받는 사람)
+  let mer='',kind=isPay||cancel?'결제':'송금';
+  let x;
+  if(!isPay&&(x=t.match(/([^\s\n:]{1,20}?)\s*님(?:에게|께|한테)/)))mer=x[1];
+  else if(!isPay&&(x=t.match(/(?:받는\s?분|받는\s?사람|받는\s?계좌|수취인|입금처)\s*[:：]?\s*([^\n]{1,30})/)))mer=x[1];
+  else if(x=t.match(/(?:가맹점|사용처|결제처|상호)\s*[:：]?\s*([^\n]{1,30})/))mer=x[1];
+  else if(x=t.match(/([^\n]{1,30}?)\s*에서\s*[^\n]{0,20}?(결제|사용|구매|승인)/))mer=x[1].replace(/^.*[0-9]\s*원\s*/,'');
+  else if((isPay||cancel)&&(x=t.match(/\d{1,2}:\d{2}[ \t]+([^\n]+)/))&&!/^\d|[*]|출금|입금/.test(x[1]))mer=x[1];
+  const NOTNAME=/원|[₩￦]|승인|발신|누적|잔액|님$|\d{1,2}:\d{2}|\(\d{3,4}\)|카드|^\d|[*]|출금|입금|이체|송금|결제|완료|알림|KRW|뱅킹|월렛|^\[.*\]$/;
+  if(!mer.trim()){   // 금액 바로 뒤에 붙은 이름: "70,000원 SKT통신요금", "₩6,500 · 메가커피"
+    const after=t.slice(pick.i).replace(MONEY_RE,'').split('\n')[0].replace(/^[\s·|:\-/()일시불할부]+/,'').trim();
+    if(after&&!NOTNAME.test(after))mer=after;
+  }
   if(!mer.trim()){
-    const ls=t.split('\n').map(s=>s.trim()).filter(s=>s&&!/원|승인|발신|누적|잔액|님|\d{1,2}:\d{2}|\(\d{3,4}\)|카드|^\d|[*]/.test(s));
+    const ls=t.replace(MONEY_RE,' ').split(/\n|\s[·|]\s?/).map(s=>s.trim()).filter(s=>s&&!NOTNAME.test(s)&&!PAYSVC.test(s));
     mer=ls[ls.length-1]||'';
   }
-  mer=mer.split(/\s+(누적|잔액|일시불|할부)/)[0].replace(/(\s*(사용|결제|승인))+$/,'').trim().slice(0,40);
-  const cancel=/취소/.test(t);
-  return{a:cancel?-amts[0]:amts[0],m:mer,y,mo:m,d};
+  mer=mer.split(/\s+(누적|잔액|일시불|할부)/)[0].replace(/^\[[^\]]*\]\s*/,'').replace(/(\s*(사용|결제|승인|완료|했어요|되었습니다|됐어요|님))+$/,'').trim().slice(0,30);
+  // 은행에서 간편결제로 돈을 옮긴 것(충전)은 지출이 아니다. 실제 결제는 간편결제 알림으로 따로 잡힌다.
+  if(kind==='송금'&&!/카카오페이|토스|네이버페이|페이코|삼성페이/.test(appName(pkg))&&(PAYSVC.test(mer)||PAYSVC.test(t)))return{skip:'충전'};
+  if(kind==='송금')mer=(/출금|인출|자동이체|자동납부/.test(t)&&!/송금|보냈|이체 ?완료|님(에게|께)/.test(t)?'출금':'송금')+(mer?' · '+mer:'');
+  return{a:cancel?-pick.v:pick.v,m:mer,y,mo:m,d,kind};
 }
 function guessCat(mer){
   if(!mer)return'';
@@ -253,23 +300,27 @@ function pullPending(){
   if(!A||!A.takePending)return 0;
   let list=[];try{list=JSON.parse(A.takePending())||[]}catch(e){}
   if(!list.length)return 0;
-  const seen=store.get('seen')||[];let n=0;
+  const seen=store.get('seen')||[],missed=store.get('missed')||[];let n=0;
   for(const it of list){
-    const p=parseText(it.text,it.ts);if(!p)continue;
-    if(seen.some(s=>s.a===p.a&&Math.abs(s.ts-it.ts)<180000))continue;   // 문자·앱 알림 중복 제거
-    seen.push({a:p.a,ts:it.ts});addParsed(p,'알림');n++;
+    const p=parseText(it.text,it.ts,it.pkg);
+    if(!p)continue;
+    if(p.skip){if(p.skip!=='광고')missed.unshift({ts:it.ts,pkg:it.pkg,text:it.text,why:p.skip});continue}
+    // 같은 결제가 여러 앱에서 알림으로 올 때(카드 앱+문자, 카카오페이+카드사, 은행 출금+체크카드) 한 번만 기록.
+    // 같은 앱에서 같은 금액이 다른 내용으로 오면 진짜 두 번 쓴 것으로 본다.
+    if(seen.some(s=>s.a===p.a&&Math.abs(s.ts-it.ts)<180000&&(s.pkg!==it.pkg||s.t===it.text)))continue;
+    seen.push({a:p.a,ts:it.ts,pkg:it.pkg,t:it.text});addParsed(p,appName(it.pkg));n++;
   }
-  store.set('seen',seen.slice(-80));
+  store.set('seen',seen.slice(-80));store.set('missed',missed.slice(0,20));
   return n;
 }
-
+const ro=w=>{const c=(w||'').charCodeAt(w.length-1)-0xAC00;return c>=0&&c<11172&&c%28&&c%28!==8?'으로':'로'};
 /* ---------- 화면 ---------- */
 function catSelect(cur,attr){
   return `<select ${attr}><option value="" ${cur?'':'selected'}>분류 선택</option>`+['생활비','저축','고정비'].map(t=>{const cs=S.settings.cats.filter(c=>c.t===t);
     return cs.length?`<optgroup label="${t}">${cs.map(c=>`<option value="${esc(c.id)}" ${c.id===cur?'selected':''}>${esc(c.n)}</option>`).join('')}</optgroup>`:''}).join('')+'</select>';
 }
 function entryRow(e){
-  return `<div class="it">${catSelect(e.c,`data-eid="${esc(e.id)}" aria-label="분류"`)}<span class="memo">${esc(e.m||'')}${e.auto?`<span class="auto">${esc(e.auto)}로 자동 기록 · ${e.d}일</span>`:''}</span><b class="num ${e.a<0?'neg':''}">${won(e.a)}</b><button class="del" data-id="${esc(e.id)}" aria-label="삭제" type="button">×</button></div>`;
+  return `<div class="it">${catSelect(e.c,`data-eid="${esc(e.id)}" aria-label="분류"`)}<span class="memo">${esc(e.m||'')}${e.auto?`<span class="auto">${esc(e.auto)}${ro(e.auto)} 자동 기록 · ${e.d}일</span>`:''}</span><b class="num ${e.a<0?'neg':''}">${won(e.a)}</b><button class="del" data-id="${esc(e.id)}" aria-label="삭제" type="button">×</button></div>`;
 }
 function render(){
   const [y,m]=S.ym;$('mlabel').textContent=`${y}년 ${m}월`;
@@ -306,6 +357,10 @@ function renderSettings(){
   $('sLiving').textContent=won(sum('생활비'));$('sFixed').textContent=won(sum('고정비'));$('sSave').textContent=won(sum('저축'));
   const rs=Object.entries(S.settings.rules);
   $('ruleRows').innerHTML=rs.map(([k,v])=>`<div class="it" style="grid-template-columns:minmax(0,1fr) auto 40px"><span class="memo">${esc(k)}</span><span class="sub">${esc((catOf(v)||{n:'삭제된 분류'}).n)}</span><button class="del" data-rk="${esc(k)}" type="button" aria-label="삭제">×</button></div>`).join('')||'<p class="hint">자동 기록을 분류하면 가맹점별 규칙이 여기에 쌓여요.</p>';
+  const ms=store.get('missed')||[];
+  $('missRows').innerHTML=ms.map((x,i)=>{const dt=new Date(x.ts);const amt=(moneyTokens(String(x.text).replace(/입출금/g,''))[0]||{}).v;
+    return `<div class="it" style="grid-template-columns:minmax(0,1fr) auto"><span class="memo">${esc(String(x.text).replace(/\s*\n\s*/g,' / ').slice(0,90))}<span class="auto">${esc(appName(x.pkg))} · ${dt.getMonth()+1}/${dt.getDate()} · ${esc(x.why)}</span></span>${amt?`<button class="btn ghost" data-mi="${i}" type="button" style="min-height:36px;padding:0 12px">${won(amt)} 기록</button>`:''}</div>`}).join('')||'<p class="hint">없어요.</p>';
+  $('missBtns').style.display=ms.length?'grid':'none';
   const on=A&&A.notifEnabled&&A.notifEnabled();
   $('notifState').textContent=on?'켜짐':'꺼짐';$('notifState').className='pill '+(on?'on':'off');
   $('notifBtn').textContent=A?(on?'알림 접근 설정 열기':'알림 접근 허용하러 가기'):'앱에서만 쓸 수 있어요';
@@ -349,8 +404,15 @@ $('setRows').onchange=e=>{const t=e.target;if(t.dataset.f==='t'){S.settings.cats
 $('setRows').onclick=e=>{const b=e.target.closest('[data-ci]');if(!b)return;S.settings.cats.splice(+b.dataset.ci,1);saveSettings();render()};
 $('setAdd').onclick=()=>{S.settings.cats.push({id:'c'+uid(),t:'생활비',n:'새 분류',b:0});saveSettings();render()};
 $('ruleRows').onclick=e=>{const b=e.target.closest('[data-rk]');if(!b)return;delete S.settings.rules[b.dataset.rk];saveSettings();renderSettings()};
+$('missRows').onclick=e=>{const b=e.target.closest('[data-mi]');if(!b)return;const ms=store.get('missed')||[];const x=ms[+b.dataset.mi];if(!x)return;
+  const t=String(x.text).replace(/입출금/g,''),dt=new Date(x.ts);let p=parseText(t,x.ts,x.pkg);
+  if(!p||p.skip){const ls=t.split('\n').map(s=>s.trim()).filter(Boolean);p={a:moneyTokens(t)[0].v,m:(ls[0]||'').slice(0,30),y:dt.getFullYear(),mo:dt.getMonth()+1,d:dt.getDate()}}
+  addParsed(p,appName(x.pkg));ms.splice(+b.dataset.mi,1);store.set('missed',ms);month=getMonth(...S.ym);render();toast(`${p.m||'내용 없음'} ${won(p.a)}원 기록했어요. 가계부 탭에서 분류를 골라 주세요`)};
+$('missCopy').onclick=()=>{const txt=(store.get('missed')||[]).map(x=>`[${x.pkg}] ${x.text}`).join('\n\n');if(A)A.copy(txt);else navigator.clipboard&&navigator.clipboard.writeText(txt).catch(()=>{});toast('놓친 알림을 복사했어요')};
+$('missClear').onclick=()=>{store.set('missed',[]);renderSettings()};
 $('notifBtn').onclick=()=>{if(A)A.openNotifSettings()};
 $('parse').onclick=()=>{const p=parseText($('sms').value);if(!p){toast('금액을 찾지 못했어요');return}
+  if(p.skip){toast(`${p.skip}으로 보여서 기록하지 않았어요. 직접 입력해 주세요`);return}
   addParsed(p,'문자');$('sms').value='';if(key(p.y,p.mo)===key(...S.ym)){S.sel=p.d;month=getMonth(...S.ym)}render();toast(`${p.m||'내용 없음'} ${won(p.a)}원 기록했어요`)};
 $('bkCopy').onclick=()=>{const data=A?A.allData():JSON.stringify(Object.fromEntries(Object.keys(localStorage).filter(k=>k.startsWith('gb:')).map(k=>[k.slice(3),JSON.parse(localStorage.getItem(k))])));
   if(A)A.copy(data);else navigator.clipboard&&navigator.clipboard.writeText(data).catch(()=>{});toast('백업을 복사했어요. 안전한 곳에 붙여넣어 두세요')};
@@ -364,7 +426,7 @@ document.querySelector('nav.tabs').onclick=e=>{const b=e.target.closest('button[
   document.querySelectorAll('.view').forEach(v=>v.classList.toggle('on',v.id==='v-'+S.view));
   if(S.view==='year')renderYear();window.scrollTo(0,0)};
 window.onBack=()=>{if(S.view!=='book'){document.querySelector('nav.tabs button[data-v=book]').click();return true}return false};
-window.onAppResume=()=>{const n=pullPending();month=getMonth(...S.ym);render();if(n)toast(`카드 결제 ${n}건을 자동 기록했어요`)};
+window.onAppResume=()=>{const n=pullPending();month=getMonth(...S.ym);render();if(n)toast(`결제·송금 ${n}건을 자동 기록했어요`)};
 window.onAppResume();
 }
 </script>
